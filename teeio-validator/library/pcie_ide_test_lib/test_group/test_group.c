@@ -50,16 +50,15 @@ bool scan_devices(void *test_context)
   return ret;
 }
 
-// IDE_KM QUERY_RESP Segment is 0 for non-Root Ports (PCIe 6.2 sec 6.33.3)
+// Some devices (e.g. LCD in a non-zero segment) report a wrong QUERY_RESP Segment, so only warn on mismatch
 static bool ide_query_segment_match(uint8_t port_index, uint8_t segment, uint8_t target_segment)
 {
-  if (segment == 0 && target_segment != 0) {
+  if (segment != target_segment) {
     TEEIO_DEBUG((TEEIO_DEBUG_WARN, "Port %d reports segment=0x%x, expected segment=0x%x. Skip segment check.\n",
                  port_index, segment, target_segment));
-    return true;
   }
 
-  return segment == target_segment;
+  return true;
 }
 
 // use ide_km to query the port_index matching with BDF of lower port

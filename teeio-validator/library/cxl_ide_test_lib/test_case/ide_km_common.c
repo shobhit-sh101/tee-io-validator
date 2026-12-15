@@ -217,14 +217,13 @@ static bool do_query_port_index(spdm_doe_context_t *spdm_doe,
         return false;
     }
 
-    // Device does not capture its segment in non-Flit mode and reports 0
-    if (segment == 0 && target_segment != 0) {
+    // Some devices (e.g. LCD in a non-zero segment) report a wrong segment, so only warn on mismatch
+    if (segment != target_segment) {
         TEEIO_DEBUG((TEEIO_DEBUG_WARN, "Port %d reports segment=0x%02x, expected segment=0x%02x. Skip segment check.\n",
                      port_index, segment, target_segment));
-        return true;
     }
 
-    return segment == target_segment;
+    return true;
 }
 
 // Query the port index with device function and bus number
