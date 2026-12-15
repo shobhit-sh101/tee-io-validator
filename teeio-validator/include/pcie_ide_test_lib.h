@@ -29,6 +29,15 @@ bool setup_ide_stream(void* doe_context, void* spdm_context,
                     ide_common_test_port_context_t* lower_port,
                     bool skip_ksetgo);
 
+// key switch to @ks
+bool ide_key_switch_to(void* doe_context, void* spdm_context,
+                    uint32_t* session_id, uint8_t* kcbar_addr,
+                    uint8_t stream_id, ide_key_set_t* k_set, uint8_t rp_stream_index,
+                    uint8_t port_index, IDE_TEST_TOPOLOGY_TYPE top_type,
+                    ide_common_test_port_context_t* upper_port,
+                    ide_common_test_port_context_t* lower_port,
+                    uint8_t ks, bool skip_ksetgo);
+
 // send K_SET_STOP for all sub-streams in both directions
 bool pcie_ide_key_set_stop_all(void *doe_context, void *spdm_context, uint32_t *session_id,
                                uint8_t stream_id, uint8_t ks, uint8_t port_index);

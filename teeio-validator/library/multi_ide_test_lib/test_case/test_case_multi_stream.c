@@ -9,11 +9,16 @@
 
 #include "hal/base.h"
 #include "hal/library/debuglib.h"
+#include "hal/library/requester/timelib.h"
 
 #include "ide_test.h"
 #include "helperlib.h"
 #include "teeio_debug.h"
+#include "pcie_ide_lib.h"
 #include "multi_ide_test_internal.h"
+
+extern int g_test_interval;
+extern int g_test_rounds;
 
 static multi_ide_test_group_context_t *get_group_context(void *test_context)
 {
@@ -144,4 +149,99 @@ void multi_ide_test_multi_stream_2_run(void *test_context)
 void multi_ide_test_multi_stream_2_teardown(void *test_context)
 {
   multi_ide_teardown_all_streams(get_group_context(test_context));
+}
+
+// Set up all streams in the order of the streams list. KeyRefresh of a PCIE/CXL.io stream needs 1 more free key/iv slot group.
+bool multi_ide_test_multi_stream_3_setup(void *test_context)
+{
+  multi_ide_test_group_context_t *group_context = get_group_context(test_context);
+
+  if(!multi_ide_setup_all_streams(group_context)) {
+    return false;
+  }
+
+  if(multi_ide_has_stream_type(group_context, false) &&
+     pcie_ide_get_free_slot_group_num(&group_context->common.upper_port) < 1) {
+    TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "MultiStream.3 needs 1 free key/iv slot group in rootport KCBar after all streams are set up.\n"));
+    multi_ide_teardown_all_streams(group_context);
+    return false;
+  }
+
+  return true;
+}
+
+// Refresh the keys of all streams in list order for each round and check that all streams stay active
+void multi_ide_test_multi_stream_3_run(void *test_context)
+{
+  ide_common_test_case_context_t *case_context = (ide_common_test_case_context_t *)test_context;
+  multi_ide_test_group_context_t *group_context = get_group_context(test_context);
+  int case_class = case_context->test_case->class_id;
+  int case_id = case_context->test_case->case_id;
+  bool passed[MAX_IDE_TEST_STREAM_NUM];
+  bool all_passed = true;
+  int rounds = 0;
+  int cmd;
+
+  check_streams_active(group_context, case_class, case_id, 1, "after setup");
+
+  for(int i = 0; i < group_context->streams_cnt; i++) {
+    passed[i] = true;
+  }
+
+  while(all_passed) {
+    for(int i = 0; i < group_context->streams_cnt; i++) {
+      multi_ide_dump_stream(group_context, &group_context->streams[i]);
+    }
+
+    if(g_test_rounds > 0 && g_test_interval > 0) {
+      if(rounds >= g_test_rounds) {
+        TEEIO_PRINT(("%d rounds of KeyRefresh are done.\n", g_test_rounds));
+        break;
+      }
+      TEEIO_PRINT(("Wait %d seconds for next KeyRefresh of all streams. (Current Rounds %d).\n", g_test_interval, rounds));
+      libspdm_sleep(1000 * 1000 * g_test_interval);
+    } else {
+      TEEIO_PRINT(("Run traffic. Press 'q' to quit test or any other keys to key_refresh all streams. (Current Rounds %d).\n", rounds));
+      cmd = getchar();
+      for(int c = cmd; c != '\n' && c != EOF; c = getchar());
+      if(cmd == 'q' || cmd == 'Q' || cmd == EOF) {
+        break;
+      }
+    }
+
+    rounds++;
+    for(int i = 0; i < group_context->streams_cnt; i++) {
+      multi_ide_stream_t *stream = &group_context->streams[i];
+      if(!multi_ide_refresh_stream(group_context, stream)) {
+        TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "KeyRefresh of %s failed in round %d.\n", stream->name, rounds));
+        passed[i] = false;
+        all_passed = false;
+      }
+    }
+
+    // refreshing one stream shall not affect the other streams
+    for(int i = 0; i < group_context->streams_cnt; i++) {
+      multi_ide_stream_t *stream = &group_context->streams[i];
+      if(!multi_ide_is_stream_active(group_context, stream)) {
+        TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "%s is not active after KeyRefresh round %d.\n", stream->name, rounds));
+        passed[i] = false;
+        all_passed = false;
+      }
+    }
+  }
+
+  for(int i = 0; i < group_context->streams_cnt; i++) {
+    multi_ide_stream_t *stream = &group_context->streams[i];
+    teeio_record_assertion_result(case_class, case_id, group_context->streams_cnt + 1 + i,
+                                  IDE_COMMON_TEST_CASE_ASSERTION_TYPE_TEST,
+                                  passed[i] ? TEEIO_TEST_RESULT_PASS : TEEIO_TEST_RESULT_FAILED,
+                                  "%s KeyRefresh %s after %d rounds.", stream->name,
+                                  passed[i] ? "succeeded and stream is active" : "failed or stream is not active", rounds);
+  }
+}
+
+// Same as MultiStream.1: assertions 2N+1 ~ 3N check that the streams are torn down
+void multi_ide_test_multi_stream_3_teardown(void *test_context)
+{
+  multi_ide_test_multi_stream_1_teardown(test_context);
 }

@@ -64,15 +64,6 @@ bool is_ide_stream_secure(TEST_IDE_TYPE ide_type,
                           int ep_cfg_space_fd, uint32_t ep_ecap_offset, uint8_t ep_ide_id
 );
 
-// key switch to @ks
-bool ide_key_switch_to(void* doe_context, void* spdm_context,
-                    uint32_t* session_id, uint8_t* kcbar_addr,
-                    uint8_t stream_id, ide_key_set_t* k_set, uint8_t rp_stream_index,
-                    uint8_t port_index, IDE_TEST_TOPOLOGY_TYPE top_type,
-                    ide_common_test_port_context_t* upper_port,
-                    ide_common_test_port_context_t* lower_port,
-                    uint8_t ks, bool skip_ksetgo);
-
 bool test_keyprog_setup_common(void *test_context);
 
 bool test_ide_km_key_set_go(const void *pci_doe_context,

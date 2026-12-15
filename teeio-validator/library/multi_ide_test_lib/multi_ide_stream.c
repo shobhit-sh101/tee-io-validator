@@ -234,12 +234,13 @@ static bool multi_ide_setup_pcie_stream(multi_ide_test_group_context_t *group_co
   multi_ide_get_port_views(group_context, stream, &rp, &ep);
 
   stream->state = MULTI_IDE_STREAM_STATE_CONFIGURED;
+  stream->key_set = PCI_IDE_KM_KEY_SET_K0;
   reset_ide_registers(&rp, top_type, stream->stream_id, stream->rp_stream_index, true);
   reset_ide_registers(&ep, top_type, stream->stream_id, stream->rp_stream_index, false);
 
   if(setup_ide_stream(group_context->spdm_doe.doe_context, group_context->spdm_doe.spdm_context,
                       &group_context->spdm_doe.session_id, stream->kcbar, stream->stream_id,
-                      PCI_IDE_KM_KEY_SET_K0, &stream->k_set, stream->rp_stream_index,
+                      stream->key_set, &stream->k_set, stream->rp_stream_index,
                       stream->port_index, top_type, &rp, &ep, false)) {
     stream->state = MULTI_IDE_STREAM_STATE_ACTIVE;
     return true;
@@ -306,14 +307,26 @@ bool multi_ide_setup_all_streams(multi_ide_test_group_context_t *group_context)
   return true;
 }
 
+// overwrite the keys in the rootport key/iv slots of k_set which is used by KeySet ks of the stream
+static void multi_ide_clear_rp_key_slots(multi_ide_stream_t *stream, uint8_t ks, ide_key_set_t *k_set)
+{
+  INTEL_KEYP_KEY_SLOT keys = {0};
+  INTEL_KEYP_IV_SLOT iv = {0};
+
+  for(int direction = 0; direction < PCIE_IDE_STREAM_DIRECTION_NUM; direction++) {
+    for(int sub_stream = 0; sub_stream < PCIE_IDE_SUB_STREAM_NUM; sub_stream++) {
+      cfg_rootport_ide_keys((INTEL_KEYP_ROOT_COMPLEX_KCBAR *)stream->kcbar, stream->rp_stream_index,
+                            direction, ks, sub_stream, k_set->slot_id[direction][sub_stream], &keys, &iv);
+    }
+  }
+}
+
 static bool multi_ide_teardown_pcie_stream(multi_ide_test_group_context_t *group_context, multi_ide_stream_t *stream)
 {
   IDE_TEST_TOPOLOGY_TYPE top_type = multi_ide_get_stream_top_type(stream);
   TEST_IDE_TYPE ide_type = multi_ide_get_stream_ide_type(stream);
   ide_common_test_port_context_t rp;
   ide_common_test_port_context_t ep;
-  INTEL_KEYP_KEY_SLOT keys = {0};
-  INTEL_KEYP_IV_SLOT iv = {0};
 
   multi_ide_get_port_views(group_context, stream, &rp, &ep);
 
@@ -328,18 +341,11 @@ static bool multi_ide_teardown_pcie_stream(multi_ide_test_group_context_t *group
 
   if(!pcie_ide_key_set_stop_all(group_context->spdm_doe.doe_context, group_context->spdm_doe.spdm_context,
                                 &group_context->spdm_doe.session_id, stream->stream_id,
-                                PCI_IDE_KM_KEY_SET_K0, stream->port_index)) {
+                                stream->key_set, stream->port_index)) {
     TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "K_SET_STOP of %s failed.\n", stream->name));
   }
 
-  // overwrite the keys in the rootport key/iv slots of this stream
-  for(int direction = 0; direction < PCIE_IDE_STREAM_DIRECTION_NUM; direction++) {
-    for(int sub_stream = 0; sub_stream < PCIE_IDE_SUB_STREAM_NUM; sub_stream++) {
-      cfg_rootport_ide_keys((INTEL_KEYP_ROOT_COMPLEX_KCBAR *)stream->kcbar, stream->rp_stream_index,
-                            direction, PCIE_IDE_STREAM_KS0, sub_stream,
-                            stream->k_set.slot_id[direction][sub_stream], &keys, &iv);
-    }
-  }
+  multi_ide_clear_rp_key_slots(stream, stream->key_set, &stream->k_set);
 
   reset_ide_registers(&rp, top_type, stream->stream_id, stream->rp_stream_index, true);
   reset_ide_registers(&ep, top_type, stream->stream_id, stream->rp_stream_index, false);
@@ -396,6 +402,52 @@ void multi_ide_teardown_all_streams(multi_ide_test_group_context_t *group_contex
   for(int i = 0; i < group_context->streams_cnt; i++) {
     multi_ide_teardown_stream(group_context, &group_context->streams[i]);
   }
+}
+
+// Switch the stream to the other KeySet with keys in newly allocated key/iv slots
+static bool multi_ide_refresh_pcie_stream(multi_ide_test_group_context_t *group_context, multi_ide_stream_t *stream)
+{
+  ide_common_test_port_context_t rp;
+  ide_common_test_port_context_t ep;
+  ide_key_set_t old_k_set = stream->k_set;
+  uint8_t old_ks = stream->key_set;
+  uint8_t new_ks = old_ks == PCI_IDE_KM_KEY_SET_K0 ? PCI_IDE_KM_KEY_SET_K1 : PCI_IDE_KM_KEY_SET_K0;
+
+  multi_ide_get_port_views(group_context, stream, &rp, &ep);
+
+  if(!ide_key_switch_to(group_context->spdm_doe.doe_context, group_context->spdm_doe.spdm_context,
+                        &group_context->spdm_doe.session_id, stream->kcbar, stream->stream_id,
+                        &stream->k_set, stream->rp_stream_index, stream->port_index,
+                        multi_ide_get_stream_top_type(stream), &rp, &ep, new_ks, false)) {
+    // the new keys may already be in use, so teardown shall stop and clear the new KeySet
+    stream->key_set = new_ks;
+    return false;
+  }
+
+  stream->key_set = new_ks;
+  // the old slots look free now and may be allocated to other streams, so clear them right away
+  multi_ide_clear_rp_key_slots(stream, old_ks, &old_k_set);
+
+  return true;
+}
+
+bool multi_ide_refresh_stream(multi_ide_test_group_context_t *group_context, multi_ide_stream_t *stream)
+{
+  TEEIO_DEBUG((TEEIO_DEBUG_INFO, "KeyRefresh %s\n", stream->name));
+
+  if(stream->state != MULTI_IDE_STREAM_STATE_ACTIVE) {
+    TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "%s is not active.\n", stream->name));
+    return false;
+  }
+
+  if(stream->type == IDE_TEST_STREAM_TYPE_CXL_CM_IDE) {
+    return cxl_setup_ide_stream(group_context->spdm_doe.doe_context, group_context->spdm_doe.spdm_context,
+                                &group_context->spdm_doe.session_id, stream->kcbar, stream->stream_id,
+                                stream->port_index, &group_context->common.upper_port, &group_context->common.lower_port,
+                                false, 0, multi_ide_get_cxl_ide_mode(group_context), true);
+  }
+
+  return multi_ide_refresh_pcie_stream(group_context, stream);
 }
 
 bool multi_ide_is_stream_active(multi_ide_test_group_context_t *group_context, multi_ide_stream_t *stream)

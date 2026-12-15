@@ -9,7 +9,7 @@
 
 #include "ide_test.h"
 
-#define MAX_MULTI_IDE_STREAM_CASE_ID 2
+#define MAX_MULTI_IDE_STREAM_CASE_ID 3
 
 typedef enum {
   MULTI_IDE_CONFIGURATION_TYPE_DEFAULT = 0,
@@ -42,6 +42,10 @@ bool multi_ide_test_multi_stream_2_setup(void *test_context);
 void multi_ide_test_multi_stream_2_run(void *test_context);
 void multi_ide_test_multi_stream_2_teardown(void *test_context);
 
+bool multi_ide_test_multi_stream_3_setup(void *test_context);
+void multi_ide_test_multi_stream_3_run(void *test_context);
+void multi_ide_test_multi_stream_3_teardown(void *test_context);
+
 // open/close rootport and device port for all streams in group_context
 bool multi_ide_open_ports(multi_ide_test_group_context_t *group_context);
 void multi_ide_close_ports(multi_ide_test_group_context_t *group_context);
@@ -64,6 +68,9 @@ bool multi_ide_setup_all_streams(multi_ide_test_group_context_t *group_context);
 // returns true if both ends of the stream are in Insecure State after teardown
 bool multi_ide_teardown_stream(multi_ide_test_group_context_t *group_context, multi_ide_stream_t *stream);
 void multi_ide_teardown_all_streams(multi_ide_test_group_context_t *group_context);
+
+// refresh the keys of an active stream: KeySet K0 <-> K1 for PCIE/CXL.io, new keys for CXL.cachemem
+bool multi_ide_refresh_stream(multi_ide_test_group_context_t *group_context, multi_ide_stream_t *stream);
 
 // check if both ends of the stream are in Secure (PCIE) or Active (CXL) State
 bool multi_ide_is_stream_active(multi_ide_test_group_context_t *group_context, multi_ide_stream_t *stream);

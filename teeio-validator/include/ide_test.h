@@ -577,6 +577,8 @@ typedef struct {
   uint8_t dev_ide_id;
   uint8_t rp_stream_index;
   ide_key_set_t k_set;
+  // PCIE/CXL.io only: IDE_KM KeySet in use, switched by KeyRefresh
+  uint8_t key_set;
   // PCIE or CXL.cachemem kcbar of the rootport
   uint8_t *kcbar;
   multi_ide_stream_state_t state;
