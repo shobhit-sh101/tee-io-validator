@@ -45,6 +45,22 @@ bool teeio_spdm_apply_version_override(void *spdm_context);
 void teeio_spdm_log_negotiated_version(void *spdm_context);
 
 /**
+ * check that the libspdm configuration and the crypto backend support a PQC algorithm
+ */
+bool teeio_spdm_is_pqc_asym_algo_supported(uint32_t pqc_asym_algo);
+bool teeio_spdm_is_kem_alg_supported(uint32_t kem_alg);
+
+/**
+ * configure the PQC algorithms offered in SPDM conformance tests (0 = not offered)
+ */
+void teeio_spdm_set_pqc_algorithms(uint32_t pqc_asym_algo, uint32_t kem_alg);
+
+/**
+ * apply the configured PQC algorithms to a client context
+ */
+bool teeio_spdm_apply_pqc_algorithms(void *spdm_context);
+
+/**
  * setup spdm connection
 */
 bool spdm_connect (void *spdm_context, uint32_t *session_id);
@@ -80,6 +96,17 @@ bool spdm_start_psk_session(void *spdm_context, const void *psk_hint,
  * retrieval performed by spdm_connect().
 */
 bool spdm_end_session(void *spdm_context, uint32_t session_id);
+
+/**
+ * Initialize spdm client and connect to the device with a secured session.
+ * On failure nothing is left allocated and *spdm_context is NULL.
+ */
+bool teeio_spdm_session_open(void **spdm_context, uint32_t *session_id);
+
+/**
+ * Stop the secured session and free the spdm context. Safe to call twice.
+ */
+void teeio_spdm_session_close(void **spdm_context, uint32_t *session_id);
 
 libspdm_return_t device_doe_receive_message(
     void *spdm_context,
@@ -141,5 +168,12 @@ void spdm_device_release_receiver_buffer (
 #ifndef LIBSPDM_MAX_SPDM_MSG_SIZE
 #define LIBSPDM_MAX_SPDM_MSG_SIZE 0x1900
 #endif
+
+/* Largest receiver buffer registered with libspdm. The shared DOE buffer is
+ * sized from it. The SPDM conformance tests do not request CHUNK_CAP, so the
+ * responder requires DataTransferSize to equal MaxSPDMmsgSize. It also covers
+ * the largest PQC messages without chunking. */
+#define LIBSPDM_MAX_RECEIVER_BUFFER_SIZE \
+    (LIBSPDM_MAX_SPDM_MSG_SIZE + LIBSPDM_TRANSPORT_ADDITIONAL_SIZE)
 
 #endif

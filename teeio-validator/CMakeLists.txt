@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 2.8.12)
+cmake_minimum_required(VERSION 3.5)
 
 project("spdm-device-attester" C)
 
@@ -36,6 +36,13 @@ SET(SPDM_DEVICE_DIR ${PROJECT_SOURCE_DIR})
 SET(TEEIO_VALIDATOR_LIB_DIR ${PROJECT_SOURCE_DIR}/library)
 set(SPDM_RESPONDER_VALIDATOR_DIR ${PROJECT_SOURCE_DIR}/../spdm-emu/SPDM-Responder-Validator)
 set(COMMON_TEST_FRAMEWORK_DIR ${PROJECT_SOURCE_DIR}/../spdm-emu/SPDM-Responder-Validator/common_test_framework)
+
+# The libspdm libraries expect the parent project to add these include directories,
+# as the top-level CMakeLists.txt of libspdm and spdm-emu do.
+INCLUDE_DIRECTORIES(
+    ${LIBSPDM_DIR}/include
+    ${LIBSPDM_DIR}/os_stub/include
+)
 
 #
 # OpenSSL specific compiled libraries.
@@ -222,6 +229,7 @@ if(ENABLE_CODEQL STREQUAL "ON")
     ADD_SUBDIRECTORY(${TEEIO_VALIDATOR_DIR}/library/cxl_tsp_test_lib)
     ADD_SUBDIRECTORY(${TEEIO_VALIDATOR_DIR}/library/tdisp_test_lib)
     ADD_SUBDIRECTORY(${TEEIO_VALIDATOR_DIR}/library/spdm_test_lib)
+    ADD_SUBDIRECTORY(${TEEIO_VALIDATOR_DIR}/library/multi_ide_test_lib)
     ADD_SUBDIRECTORY(${LIBSPDM_DIR}/os_stub/rnglib)
     ADD_SUBDIRECTORY(${LIBSPDM_DIR}/os_stub/platform_lib)
     ADD_SUBDIRECTORY(${LIBSPDM_DIR}/os_stub/platform_lib_null)
@@ -246,7 +254,12 @@ ADD_COMPILE_OPTIONS(-DLIBSPDM_CONFIG="${PROJECT_SOURCE_DIR}/include/spdm_lib_con
         if(CRYPTO STREQUAL "mbedtls")
             ADD_SUBDIRECTORY(${LIBSPDM_DIR}/os_stub/mbedtlslib out/mbedtlslib.lib)
         elseif(CRYPTO STREQUAL "openssl")
+            # libspdm builds OpenSSL as a shared library unless TOOLCHAIN is NONE. The
+            # teeio-validator executables are linked with -static, so they need libcrypto.a.
+            SET(TEEIO_TOOLCHAIN ${TOOLCHAIN})
+            SET(TOOLCHAIN NONE)
             ADD_SUBDIRECTORY(${LIBSPDM_DIR}/os_stub/openssllib out/openssllib.lib)
+            SET(TOOLCHAIN ${TEEIO_TOOLCHAIN})
         endif()
     endif()
 
@@ -268,6 +281,7 @@ ADD_COMPILE_OPTIONS(-DLIBSPDM_CONFIG="${PROJECT_SOURCE_DIR}/include/spdm_lib_con
     ADD_SUBDIRECTORY(${PROJECT_SOURCE_DIR}/library/cxl_tsp_test_lib out/cxl_tsp_test_lib.lib)
     ADD_SUBDIRECTORY(${PROJECT_SOURCE_DIR}/library/tdisp_test_lib out/tdisp_test_lib.lib)
     ADD_SUBDIRECTORY(${PROJECT_SOURCE_DIR}/library/spdm_test_lib out/spdm_test_lib.lib)
+    ADD_SUBDIRECTORY(${PROJECT_SOURCE_DIR}/library/multi_ide_test_lib out/multi_ide_test_lib.lib)
     ADD_SUBDIRECTORY(${LIBSPDM_DIR}/os_stub/rnglib out/spdm_rnglib.lib)
     ADD_SUBDIRECTORY(${LIBSPDM_DIR}/os_stub/platform_lib out/spdm_platform_lib.lib)
     ADD_SUBDIRECTORY(${LIBSPDM_DIR}/os_stub/platform_lib_null out/spdm_platform_lib_null.lib)

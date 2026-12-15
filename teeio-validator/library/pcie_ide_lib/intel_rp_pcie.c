@@ -11,6 +11,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdarg.h>
+#include <stdint.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <sys/mman.h>
@@ -189,10 +191,51 @@ void prime_rc_ide_keys(
     }
 }
 
+// Split addr into its offset within a page and the mmap() length covering KCBAR.
+// Works for both the physical KCBAR address and the returned virtual pointer,
+// because mmap() preserves the in-page offset.
+static bool get_kcbar_map_layout(uint64_t addr, uint64_t *page_offset, size_t *map_len)
+{
+    long page_size = sysconf(_SC_PAGE_SIZE);
+    if (page_size <= 0 || ((uint64_t)page_size & ((uint64_t)page_size - 1)) != 0) {
+        TEEIO_DEBUG ((TEEIO_DEBUG_ERROR, "Invalid system page size %ld\n", page_size));
+        return false;
+    }
+
+    if (addr > UINT64_MAX - KCBAR_MEMORY_SIZE) {
+        TEEIO_DEBUG ((TEEIO_DEBUG_ERROR, "Invalid kcbar address 0x%" PRIx64 "\n", addr));
+        return false;
+    }
+
+    *page_offset = addr & ((uint64_t)page_size - 1);
+    if (*page_offset > SIZE_MAX - KCBAR_MEMORY_SIZE) {
+        return false;
+    }
+    *map_len = (size_t)*page_offset + KCBAR_MEMORY_SIZE;
+
+    return true;
+}
+
 uint8_t* map_kcbar_addr(uint64_t addr, int* mapped_fd)
 {
+    uint64_t page_offset = 0;
+    size_t map_len = 0;
+
     // we need to map the kcbar_addr to user space
-    if(addr == 0) {
+    if(addr == 0 || mapped_fd == NULL) {
+        return NULL;
+    }
+    *mapped_fd = -1;
+
+    if (!get_kcbar_map_layout(addr, &page_offset, &map_len)) {
+        return NULL;
+    }
+
+    // mmap() requires a page-aligned offset
+    uint64_t map_base = addr - page_offset;
+    off_t map_offset = (off_t)map_base;
+    if (map_offset < 0 || (uint64_t)map_offset != map_base) {
+        TEEIO_DEBUG ((TEEIO_DEBUG_ERROR, "kcbar address 0x%" PRIx64 " out of off_t range\n", addr));
         return NULL;
     }
 
@@ -201,7 +244,7 @@ uint8_t* map_kcbar_addr(uint64_t addr, int* mapped_fd)
         TEEIO_DEBUG ((TEEIO_DEBUG_ERROR, "Failed to open /dev/mem\n"));
         return NULL;
     }
-    uint8_t * mem_ptr = (uint8_t *)mmap(NULL, KCBAR_MEMORY_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, mem_fd, addr);
+    void *mem_ptr = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, mem_fd, map_offset);
     if (mem_ptr == MAP_FAILED) {
         TEEIO_DEBUG ((TEEIO_DEBUG_ERROR, "Failed to mmap kcbar\n"));
         close(mem_fd);
@@ -210,23 +253,50 @@ uint8_t* map_kcbar_addr(uint64_t addr, int* mapped_fd)
 
     *mapped_fd = mem_fd;
 
-    return mem_ptr;
+    return (uint8_t *)mem_ptr + page_offset;
 }
 
 bool unmap_kcbar_addr(int kcbar_mem_fd, uint8_t* mapped_kcbar_addr)
 {
+    uint64_t page_offset = 0;
+    size_t map_len = 0;
+    bool ret = true;
+
     if(kcbar_mem_fd > 0 && mapped_kcbar_addr != NULL){
-        munmap(mapped_kcbar_addr, KCBAR_MEMORY_SIZE);
+        // Recover the page-aligned pointer and length originally passed to mmap()
+        if (get_kcbar_map_layout((uint64_t)(uintptr_t)mapped_kcbar_addr, &page_offset, &map_len)) {
+            if (munmap(mapped_kcbar_addr - page_offset, map_len) != 0) {
+                TEEIO_DEBUG ((TEEIO_DEBUG_ERROR, "Failed to munmap kcbar\n"));
+                ret = false;
+            }
+        } else {
+            ret = false;
+        }
         close(kcbar_mem_fd);
-        return true;
+        return ret;
     }
 
     return false;
 }
 
+// mmap() maps whole pages, so more than KCBAR_MEMORY_SIZE bytes behind the KCBAR can be accessed
+size_t get_kcbar_mapped_size(const uint8_t *mapped_kcbar_addr)
+{
+    uint64_t page_offset = 0;
+    size_t map_len = 0;
 
-// Parse the KEYP table and map the kcbar address
-bool parse_keyp_table(ide_common_test_port_context_t *port_context, INTEL_KEYP_PROTOCOL_TYPE keyp_protocol)
+    if (mapped_kcbar_addr == NULL ||
+        !get_kcbar_map_layout((uint64_t)(uintptr_t)mapped_kcbar_addr, &page_offset, &map_len)) {
+        return 0;
+    }
+
+    size_t page_size = (size_t)sysconf(_SC_PAGE_SIZE);
+    return ((map_len + page_size - 1) & ~(page_size - 1)) - (size_t)page_offset;
+}
+
+
+// Parse the KEYP table and map the kcbar of keyp_protocol for the root port
+bool map_keyp_kcbar(IDE_PORT *port, INTEL_KEYP_PROTOCOL_TYPE keyp_protocol, uint8_t **mapped_kcbar_addr, int *kcbar_fd)
 {
   const char *keyp_table = "/sys/firmware/acpi/tables/KEYP";
   const char KEYP_SIGNATURE[] = {'K', 'E', 'Y', 'P'};
@@ -239,14 +309,14 @@ bool parse_keyp_table(ide_common_test_port_context_t *port_context, INTEL_KEYP_P
   uint32_t size = 0;
   uint64_t kcbar_addr = 0;
 
-  if (port_context == NULL || port_context->port->port_type != IDE_PORT_TYPE_ROOTPORT)
+  if (port == NULL || port->port_type != IDE_PORT_TYPE_ROOTPORT || mapped_kcbar_addr == NULL || kcbar_fd == NULL)
   {
     TEEIO_ASSERT(false);
     return false;
   }
 
-  port_context->kcbar_fd = -1;
-  port_context->mapped_kcbar_addr = 0;
+  *kcbar_fd = -1;
+  *mapped_kcbar_addr = 0;
 
   int fd = open(keyp_table, O_RDONLY);
   if (fd == -1)
@@ -261,6 +331,7 @@ bool parse_keyp_table(ide_common_test_port_context_t *port_context, INTEL_KEYP_P
   lseek(fd, 0, SEEK_SET);
   size_t bytes_read = read(fd, buffer, size);
   TEEIO_ASSERT(bytes_read == size);
+  close(fd);
 
   INTEL_KEYP_ACPI *keyp = (INTEL_KEYP_ACPI *)buffer;
   if (memcmp(keyp->signature, KEYP_SIGNATURE, sizeof(keyp->signature)) != 0)
@@ -290,10 +361,10 @@ bool parse_keyp_table(ide_common_test_port_context_t *port_context, INTEL_KEYP_P
     for (i = 0; i < kcu->RootPortCount; i++)
     {
       krpi = (INTEL_KEYP_ROOT_PORT_INFORMATION *)(buffer + offset + sizeof(INTEL_KEYP_KEY_CONFIGURATION_UNIT) + i * sizeof(INTEL_KEYP_ROOT_PORT_INFORMATION));
-      if (krpi->SegmentNumber == port_context->port->segment &&
-          krpi->Bus == port_context->port->bus &&
-          krpi->Bits.Device == port_context->port->device &&
-          krpi->Bits.Function == port_context->port->function)
+      if (krpi->SegmentNumber == port->segment &&
+          krpi->Bus == port->bus &&
+          krpi->Bits.Device == port->device &&
+          krpi->Bits.Function == port->function)
       {
         found = true;
         break;
@@ -315,14 +386,26 @@ bool parse_keyp_table(ide_common_test_port_context_t *port_context, INTEL_KEYP_P
   }
 
   // we need to map the kcbar_addr to user space
-  port_context->mapped_kcbar_addr = map_kcbar_addr(kcbar_addr, &port_context->kcbar_fd);
-  if (port_context->mapped_kcbar_addr == NULL)
+  *mapped_kcbar_addr = map_kcbar_addr(kcbar_addr, kcbar_fd);
+  if (*mapped_kcbar_addr == NULL)
   {
     TEEIO_ASSERT(false);
     return false;
   }
 
   return true;
+}
+
+// Parse the KEYP table and map the kcbar address
+bool parse_keyp_table(ide_common_test_port_context_t *port_context, INTEL_KEYP_PROTOCOL_TYPE keyp_protocol)
+{
+  if (port_context == NULL)
+  {
+    TEEIO_ASSERT(false);
+    return false;
+  }
+
+  return map_keyp_kcbar(port_context->port, keyp_protocol, &port_context->mapped_kcbar_addr, &port_context->kcbar_fd);
 }
 
 // Initialize key configuration registers block

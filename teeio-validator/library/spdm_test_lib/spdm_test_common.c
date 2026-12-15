@@ -16,7 +16,8 @@
 
 // SPDM supported config items
 const char* m_spdm_test_configuration_name[] = {
-  "default"
+  "default",
+  NULL
 };
 
 uint32_t m_spdm_config_bitmask = SPDM_TEST_CONFIGURATION_BITMASK;
@@ -45,7 +46,7 @@ static const char* get_test_configuration_name (int configuration_type)
   return m_spdm_test_configuration_name[configuration_type];
 }
 
-static uint32_t get_test_configuration_bitmask (int top_tpye)
+static uint32_t get_test_configuration_bitmask (int top_type)
 {
   return m_spdm_config_bitmask;
 }

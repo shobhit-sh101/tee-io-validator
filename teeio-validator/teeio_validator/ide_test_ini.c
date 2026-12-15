@@ -24,6 +24,7 @@
       6) LF(\n, 0xA) or CR(\r, 0xD) can be used as line break.
  **/
 
+#include <errno.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <fcntl.h>
@@ -37,6 +38,7 @@
 #include "helperlib.h"
 #include "teeio_debug.h"
 #include "ide_test.h"
+#include "industry_standard/spdm.h"
 
 extern uint16_t g_scan_segment;
 extern uint8_t g_scan_bus;
@@ -68,12 +70,18 @@ const char *IDE_TEST_TOPOLOGY_TYPE_NAMES[] = {
     "link_ide",
     "selective_and_link_ide"};
 
+const char *IDE_TEST_STREAM_TYPE_NAMES[] = {
+    "link_ide",
+    "selective_ide",
+    "cxl_cm_ide"};
+
 const char *TEEIO_TEST_CATEGORY_NAMES[] = {
     "pcie-ide",
     "cxl-ide",
     "cxl-tsp",
     "tdisp",
-    "spdm"
+    "spdm",
+    "multi-ide"
 };
 
 #define IS_HYPHEN(a) ((a) == '-')
@@ -404,12 +412,21 @@ bool IsValidValue(
     uint8_t *Value,
     uint32_t Length)
 {
-  if (IsValidName(Value, Length) || IsValidGuid(Value, Length))
+  if (IsValidGuid(Value, Length))
   {
     return true;
   }
 
-  return false;
+  for (uint32_t Index = 0; Index < Length; Index++)
+  {
+    // '=' separates the name and the value of a stream attribute, e.g. streams = link_ide:1:tc=0
+    if (!IsValidNameChar(Value[Index]) && Value[Index] != '=')
+    {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 bool IsValidSection(
@@ -1419,6 +1436,62 @@ bool GetHexUint32FromDataFile(
 }
 
 /**
+  Convert a section entry value in decimal or hexadecimal format to uint32_t.
+  A hexadecimal value shall have the "0x" or "0X" prefix, for example 0x10.
+  A decimal value has no prefix, for example 16. A leading zero does not
+  make it octal: 010 is 10.
+
+  @param[in]  Value           Section entry value, as got by GetStringFromDataFile().
+  @param[out] Data            Point to the got uint32_t value.
+
+  @retval true      The value is converted.
+  @retval false     The value is invalid.
+**/
+static bool DecimalOrHexStringToUint32(
+    uint8_t *Value,
+    uint32_t *Data)
+{
+  uint32_t Length;
+  int base;
+  unsigned long result = 0;
+  char *end_ptr = NULL;
+
+  if ((Value == NULL) || (Data == NULL))
+  {
+    return false;
+  }
+
+  Length = (uint32_t)strlen((const char *)Value);
+  if (IsValidHexString(Value, Length))
+  {
+    base = 16;
+  }
+  // IsValidDecimalString() accepts an empty string, so check Length too.
+  else if ((Length > 0) && IsValidDecimalString(Value, Length))
+  {
+    base = 10;
+  }
+  else
+  {
+    return false;
+  }
+
+  errno = 0;
+  result = strtoul((const char *)Value, &end_ptr, base);
+  if ((errno != 0) || (*end_ptr != '\0'))
+  {
+    return false;
+  }
+  if (result > UINT32_MAX)
+  {
+    return false;
+  }
+  *Data = (uint32_t)result;
+
+  return true;
+}
+
+/**
   Get section entry decimal uint32_t array.
   "1,2 ,3,15" => [1,2,3,15]
 
@@ -1606,6 +1679,9 @@ bool ParseTestSuiteSection(void *context, IDE_TEST_CONFIG *test_config, int inde
       return false;
     }
     test_suite.type = get_topology_type_from_name(entry_value);
+  } else if(test_suite.test_category == TEEIO_TEST_CATEGORY_MULTI_IDE) {
+    // The streams are listed in Topology_x. Its type shall be selective_and_link_ide.
+    test_suite.type = IDE_TEST_TOPOLOGY_TYPE_SEL_LINK_IDE;
   } else {
     // Other test category either not care the type or use fixed LINK_IDE (like CXL).
     test_suite.type = IDE_TEST_TOPOLOGY_TYPE_LINK_IDE;
@@ -1628,6 +1704,19 @@ bool ParseTestSuiteSection(void *context, IDE_TEST_CONFIG *test_config, int inde
   {
     TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] topology_%d type doesnot match test_suite.type\n", section_name, data32));
     return false;
+  }
+  if (test_suite.test_category == TEEIO_TEST_CATEGORY_MULTI_IDE)
+  {
+    if (top->streams_cnt == 0)
+    {
+      TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] streams is missing in topology_%d.\n", section_name, data32));
+      return false;
+    }
+    if (top->connection != IDE_TEST_CONNECT_DIRECT)
+    {
+      TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] connection of topology_%d shall be direct.\n", section_name, data32));
+      return false;
+    }
   }
   test_suite.topology_id = data32;
 
@@ -1769,6 +1858,8 @@ bool ParseConfigurationSection(void *context, IDE_TEST_CONFIG *test_config, int 
       return false;
     }
     config.type = get_topology_type_from_name(entry_value);
+  } else if(config.test_category == TEEIO_TEST_CATEGORY_MULTI_IDE) {
+    config.type = IDE_TEST_TOPOLOGY_TYPE_SEL_LINK_IDE;
   } else {
     // Other test category either not care the type or use fixed LINK_IDE (like CXL).
     config.type = IDE_TEST_TOPOLOGY_TYPE_LINK_IDE;
@@ -2071,6 +2162,203 @@ bool ParsePathInTopologySection(void *context, char* section_name, char* entry_n
   return true;
 }
 
+// Parse an optional attribute of a stream in the streams list: tc=<0-7> or addr=<base>-<limit>
+static bool ParseStreamAttribute(const char* section_name, char* attr, IDE_TEST_STREAM* stream, bool* tc_set)
+{
+  const char *stream_name = IDE_TEST_STREAM_TYPE_NAMES[stream->type];
+  char *end = NULL;
+  char *value = NULL;
+  int pos = 0;
+
+  if(stream->type == IDE_TEST_STREAM_TYPE_CXL_CM_IDE) {
+    TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] %s:%d accepts no attributes (%s).\n", section_name, stream_name, stream->stream_id, attr));
+    return false;
+  }
+
+  pos = find_char_in_str(attr, '=');
+  if(pos <= 0 || attr[pos + 1] == '\0') {
+    TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] Invalid attribute (%s) of %s:%d. Expected tc=<0-7> or addr=<base>-<limit>.\n",
+                 section_name, attr, stream_name, stream->stream_id));
+    return false;
+  }
+  attr[pos] = '\0';
+  value = attr + pos + 1;
+
+  if(strcmp(attr, "tc") == 0) {
+    unsigned long tc = strtoul(value, &end, 10);
+    if(*tc_set || *end != '\0' || tc > MAX_IDE_TEST_STREAM_TC) {
+      TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] tc (%s) of %s:%d shall be set once and be in [0, %d].\n",
+                   section_name, value, stream_name, stream->stream_id, MAX_IDE_TEST_STREAM_TC));
+      return false;
+    }
+    stream->tc = (uint8_t)tc;
+    *tc_set = true;
+    return true;
+  }
+
+  if(strcmp(attr, "addr") != 0) {
+    TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] Unknown attribute (%s) of %s:%d. Expected tc or addr.\n",
+                 section_name, attr, stream_name, stream->stream_id));
+    return false;
+  }
+
+  if(stream->type != IDE_TEST_STREAM_TYPE_SEL_IDE || stream->has_addr_range) {
+    TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] addr can be set once and only for selective_ide streams (%s:%d).\n",
+                 section_name, stream_name, stream->stream_id));
+    return false;
+  }
+
+  pos = find_char_in_str(value, '-');
+  if(pos > 0) {
+    value[pos] = '\0';
+    stream->addr_base = strtoull(value, &end, 16);
+    if(*end == '\0' && value[pos + 1] != '\0') {
+      stream->addr_limit = strtoull(value + pos + 1, &end, 16);
+    }
+  }
+  if(pos <= 0 || *end != '\0' || stream->addr_base > stream->addr_limit ||
+     stream->addr_base % IDE_ADDR_ASSOC_GRANULARITY != 0 || (stream->addr_limit + 1) % IDE_ADDR_ASSOC_GRANULARITY != 0) {
+    TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] Invalid addr of %s:%d. Expected <base>-<limit> in hex with base <= limit, "
+                 "base aligned to 1MB and limit ending with fffff.\n", section_name, stream_name, stream->stream_id));
+    return false;
+  }
+  stream->has_addr_range = true;
+
+  return true;
+}
+
+// Parse the streams string in Topology_x section. Each stream is
+// <type>:<stream_id>[:tc=<0-7>][:addr=<base>-<limit>], for example:
+//  link_ide:1,link_ide:3:tc=1,selective_ide:2,selective_ide:4:tc=1:addr=0x80000000-0x801fffff,cxl_cm_ide:0
+bool ParseStreamsInTopologySection(const char* section_name, const char* streams, IDE_TEST_TOPOLOGY* top)
+{
+  char str_buf[MAX_LINE_LENGTH * 2] = {0};
+  char *ptr = str_buf;
+  char *id_str = NULL;
+  char *attr = NULL;
+  char *end = NULL;
+  int pos = 0;
+  int sep = 0;
+  int cnt = 0;
+  int type = 0;
+  unsigned long stream_id = 0;
+
+  if(strlen(streams) >= sizeof(str_buf)) {
+    TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] streams is longer than %d characters.\n", section_name, (int)sizeof(str_buf) - 1));
+    return false;
+  }
+  strncpy(str_buf, streams, sizeof(str_buf) - 1);
+
+  do {
+    pos = find_char_in_str(ptr, ',');
+    if(pos != -1) {
+      ptr[pos] = '\0';
+    }
+
+    if(cnt == MAX_IDE_TEST_STREAM_NUM) {
+      TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] streams shall have at most %d entries.\n", section_name, MAX_IDE_TEST_STREAM_NUM));
+      return false;
+    }
+
+    sep = find_char_in_str(ptr, ':');
+    if(sep <= 0 || ptr[sep + 1] == '\0') {
+      TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] Invalid stream (%s). Expected <type>:<stream_id>[:tc=<0-7>][:addr=<base>-<limit>].\n", section_name, ptr));
+      return false;
+    }
+    ptr[sep] = '\0';
+
+    for(type = 0; type < IDE_TEST_STREAM_TYPE_NUM; type++) {
+      if(strcmp(ptr, IDE_TEST_STREAM_TYPE_NAMES[type]) == 0) {
+        break;
+      }
+    }
+    if(type == IDE_TEST_STREAM_TYPE_NUM) {
+      TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] Invalid stream type (%s).\n", section_name, ptr));
+      return false;
+    }
+
+    id_str = ptr + sep + 1;
+    attr = NULL;
+    sep = find_char_in_str(id_str, ':');
+    if(sep != -1) {
+      id_str[sep] = '\0';
+      attr = id_str + sep + 1;
+    }
+
+    stream_id = strtoul(id_str, &end, 10);
+    if(*id_str == '\0' || *end != '\0' || stream_id > MAX_STREAM_ID) {
+      TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] Invalid stream_id (%s) of %s.\n", section_name, id_str, ptr));
+      return false;
+    }
+
+    // stream id in cxl-ide is always 0 according to cxl-spec
+    if(type == IDE_TEST_STREAM_TYPE_CXL_CM_IDE && stream_id != 0) {
+      TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] stream_id of %s shall be 0.\n", section_name, ptr));
+      return false;
+    }
+
+    IDE_TEST_STREAM *stream = &top->streams[cnt];
+    bool tc_set = false;
+    memset(stream, 0, sizeof(IDE_TEST_STREAM));
+    stream->type = (IDE_TEST_STREAM_TYPE)type;
+    stream->stream_id = (uint8_t)stream_id;
+
+    while(attr != NULL) {
+      sep = find_char_in_str(attr, ':');
+      if(sep != -1) {
+        attr[sep] = '\0';
+      }
+      if(!ParseStreamAttribute(section_name, attr, stream, &tc_set)) {
+        return false;
+      }
+      attr = sep != -1 ? attr + sep + 1 : NULL;
+    }
+
+    for(int i = 0; i < cnt; i++) {
+      IDE_TEST_STREAM *other = &top->streams[i];
+
+      // CXL.cachemem IDE is set up once per link and the CXL KCBar has one key set per direction
+      if(type == IDE_TEST_STREAM_TYPE_CXL_CM_IDE && other->type == IDE_TEST_STREAM_TYPE_CXL_CM_IDE) {
+        TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] Only one cxl_cm_ide stream is supported.\n", section_name));
+        return false;
+      }
+      if(type == IDE_TEST_STREAM_TYPE_CXL_CM_IDE || other->type == IDE_TEST_STREAM_TYPE_CXL_CM_IDE) {
+        continue;
+      }
+
+      // PCIe 6.2 Section 6.33.4: the Stream ID of every enabled IDE Stream shall be unique at a Port
+      if(other->stream_id == stream_id) {
+        TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] Duplicated stream_id (%lu).\n", section_name, stream_id));
+        return false;
+      }
+
+      if(other->type != type || other->tc != stream->tc) {
+        continue;
+      }
+      if(type == IDE_TEST_STREAM_TYPE_LINK_IDE) {
+        // PCIe 6.2 Section 6.33: a Link IDE Stream secures all TLPs of its TC
+        TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] link_ide:%d and link_ide:%lu use the same tc (%d). Link IDE streams shall use different TCs.\n",
+                     section_name, other->stream_id, stream_id, stream->tc));
+      } else {
+        // PCIe 6.2 Section 6.33.4: Selective IDE Streams shall not overlap in RID range, which is the device for all of them here
+        TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] selective_ide:%d and selective_ide:%lu use the same tc (%d). Selective IDE streams to one device shall use different TCs.\n",
+                     section_name, other->stream_id, stream_id, stream->tc));
+      }
+      return false;
+    }
+
+    cnt++;
+
+    if(pos != -1) {
+      ptr += (pos + 1);
+    }
+  } while(pos != -1);
+
+  top->streams_cnt = cnt;
+
+  return true;
+}
+
 bool ParseTopologySection(void *context, IDE_TEST_CONFIG *test_config, int index)
 {
   char entry_name[MAX_ENTRY_NAME_LENGTH] = {0};
@@ -2127,16 +2415,32 @@ bool ParseTopologySection(void *context, IDE_TEST_CONFIG *test_config, int index
   }
   topology->connection = get_connection_from_name(entry_value);
 
-  // stream_id
-  sprintf(entry_name, "stream_id");
-  if (!GetDecimalUint32FromDataFile(context, (uint8_t *)section_name, (uint8_t *)entry_name, &data32))
+  // optional streams
+  sprintf(entry_name, "streams");
+  if (GetStringFromDataFile(context, (uint8_t *)section_name, (uint8_t *)entry_name, &entry_value))
   {
-    TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] stream_id is missing.\n", section_name));
+    if(!ParseStreamsInTopologySection(section_name, (const char *)entry_value, topology)) {
+      return false;
+    }
   }
-  if(data32 > MAX_STREAM_ID) {
-    TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] stream_id(%d) shall be in [0, 255].\n", section_name, data32));
+
+  // optional stream_id (decimal or hex), default 0
+  sprintf(entry_name, "stream_id");
+  data32 = 0;
+  if (GetStringFromDataFile(context, (uint8_t *)section_name, (uint8_t *)entry_name, &entry_value))
+  {
+    if (!DecimalOrHexStringToUint32(entry_value, &data32))
+    {
+      TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] Invalid stream_id. %s\n", section_name, entry_value));
+      return false;
+    }
+    if (data32 > MAX_STREAM_ID)
+    {
+      TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] stream_id(%u) shall be in [0, 255].\n", section_name, data32));
+      return false;
+    }
   }
-  topology->stream_id = data32;
+  topology->stream_id = (uint8_t)data32;
 
   // optional tdisp_function_id
   sprintf(entry_name, "tdisp_function_id");
@@ -2236,6 +2540,85 @@ static bool parse_spdm_version(const char *value, uint8_t *spdm_version)
   return true;
 }
 
+typedef struct {
+  const char *name;
+  uint32_t value;
+} teeio_pqc_alg_name_t;
+
+static const teeio_pqc_alg_name_t m_pqc_asym_algo_names[] = {
+  {"ML_DSA_44", SPDM_ALGORITHMS_PQC_ASYM_ALGO_ML_DSA_44},
+  {"ML_DSA_65", SPDM_ALGORITHMS_PQC_ASYM_ALGO_ML_DSA_65},
+  {"ML_DSA_87", SPDM_ALGORITHMS_PQC_ASYM_ALGO_ML_DSA_87},
+  {"SLH_DSA_SHA2_128S", SPDM_ALGORITHMS_PQC_ASYM_ALGO_SLH_DSA_SHA2_128S},
+  {"SLH_DSA_SHAKE_128S", SPDM_ALGORITHMS_PQC_ASYM_ALGO_SLH_DSA_SHAKE_128S},
+  {"SLH_DSA_SHA2_128F", SPDM_ALGORITHMS_PQC_ASYM_ALGO_SLH_DSA_SHA2_128F},
+  {"SLH_DSA_SHAKE_128F", SPDM_ALGORITHMS_PQC_ASYM_ALGO_SLH_DSA_SHAKE_128F},
+  {"SLH_DSA_SHA2_192S", SPDM_ALGORITHMS_PQC_ASYM_ALGO_SLH_DSA_SHA2_192S},
+  {"SLH_DSA_SHAKE_192S", SPDM_ALGORITHMS_PQC_ASYM_ALGO_SLH_DSA_SHAKE_192S},
+  {"SLH_DSA_SHA2_192F", SPDM_ALGORITHMS_PQC_ASYM_ALGO_SLH_DSA_SHA2_192F},
+  {"SLH_DSA_SHAKE_192F", SPDM_ALGORITHMS_PQC_ASYM_ALGO_SLH_DSA_SHAKE_192F},
+  {"SLH_DSA_SHA2_256S", SPDM_ALGORITHMS_PQC_ASYM_ALGO_SLH_DSA_SHA2_256S},
+  {"SLH_DSA_SHAKE_256S", SPDM_ALGORITHMS_PQC_ASYM_ALGO_SLH_DSA_SHAKE_256S},
+  {"SLH_DSA_SHA2_256F", SPDM_ALGORITHMS_PQC_ASYM_ALGO_SLH_DSA_SHA2_256F},
+  {"SLH_DSA_SHAKE_256F", SPDM_ALGORITHMS_PQC_ASYM_ALGO_SLH_DSA_SHAKE_256F},
+};
+
+static const teeio_pqc_alg_name_t m_kem_alg_names[] = {
+  {"ML_KEM_512", SPDM_ALGORITHMS_KEM_ALG_ML_KEM_512},
+  {"ML_KEM_768", SPDM_ALGORITHMS_KEM_ALG_ML_KEM_768},
+  {"ML_KEM_1024", SPDM_ALGORITHMS_KEM_ALG_ML_KEM_1024},
+};
+
+static bool parse_pqc_alg_name(const teeio_pqc_alg_name_t *names, size_t count,
+                               const char *name, uint32_t *value)
+{
+  if (strcmp(name, "none") == 0) {
+    *value = 0;
+    return true;
+  }
+  for (size_t i = 0; i < count; i++) {
+    if (strcmp(names[i].name, name) == 0) {
+      *value = names[i].value;
+      return true;
+    }
+  }
+  return false;
+}
+
+static const char *get_pqc_alg_name(const teeio_pqc_alg_name_t *names, size_t count,
+                                    uint32_t value)
+{
+  for (size_t i = 0; i < count; i++) {
+    if (names[i].value == value) {
+      return names[i].name;
+    }
+  }
+  return "none";
+}
+
+bool teeio_parse_pqc_asym_algo(const char *name, uint32_t *pqc_asym_algo)
+{
+  return parse_pqc_alg_name(m_pqc_asym_algo_names,
+                            LIBSPDM_ARRAY_SIZE(m_pqc_asym_algo_names), name, pqc_asym_algo);
+}
+
+bool teeio_parse_kem_alg(const char *name, uint32_t *kem_alg)
+{
+  return parse_pqc_alg_name(m_kem_alg_names, LIBSPDM_ARRAY_SIZE(m_kem_alg_names), name,
+                            kem_alg);
+}
+
+const char *teeio_get_pqc_asym_algo_name(uint32_t pqc_asym_algo)
+{
+  return get_pqc_alg_name(m_pqc_asym_algo_names,
+                          LIBSPDM_ARRAY_SIZE(m_pqc_asym_algo_names), pqc_asym_algo);
+}
+
+const char *teeio_get_kem_alg_name(uint32_t kem_alg)
+{
+  return get_pqc_alg_name(m_kem_alg_names, LIBSPDM_ARRAY_SIZE(m_kem_alg_names), kem_alg);
+}
+
 bool ParseMainSection(void *context, IDE_TEST_CONFIG *test_config)
 {
   char section_name[MAX_SECTION_NAME_LENGTH] = {0};
@@ -2288,6 +2671,36 @@ bool ParseMainSection(void *context, IDE_TEST_CONFIG *test_config)
                    section_name, entry_name, entry_value));
       return false;
     }
+  }
+
+  test_config->main_config.pqc_asym_algo = 0;
+  sprintf(entry_name, "%s", MAIN_SECTION_PQC_ASYM_ALGO);
+  if (GetStringFromDataFile(context, (uint8_t *)section_name, (uint8_t *)entry_name, &entry_value) &&
+      !teeio_parse_pqc_asym_algo((const char *)entry_value,
+                                      &test_config->main_config.pqc_asym_algo))
+  {
+    TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] %s shall be none, ML_DSA_xx or SLH_DSA_xx. %s\n",
+                 section_name, entry_name, entry_value));
+    return false;
+  }
+
+  test_config->main_config.kem_alg = 0;
+  sprintf(entry_name, "%s", MAIN_SECTION_KEM_ALG);
+  if (GetStringFromDataFile(context, (uint8_t *)section_name, (uint8_t *)entry_name, &entry_value) &&
+      !teeio_parse_kem_alg((const char *)entry_value, &test_config->main_config.kem_alg))
+  {
+    TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] %s shall be none or ML_KEM_xx. %s\n",
+                 section_name, entry_name, entry_value));
+    return false;
+  }
+
+  if ((test_config->main_config.pqc_asym_algo != 0 || test_config->main_config.kem_alg != 0) &&
+      test_config->main_config.spdm_version != TEEIO_SPDM_VERSION_AUTO &&
+      test_config->main_config.spdm_version < 0x14)
+  {
+    TEEIO_DEBUG((TEEIO_DEBUG_ERROR, "[%s] %s and %s require spdm_version auto or 1.4\n",
+                 section_name, MAIN_SECTION_PQC_ASYM_ALGO, MAIN_SECTION_KEM_ALG));
+    return false;
   }
 
   return true;
@@ -2410,6 +2823,10 @@ void dump_test_config(IDE_TEST_CONFIG *test_config)
     TEEIO_DEBUG((TEEIO_DEBUG_VERBOSE, "  spdm_version=%u.%u\n",
                  main_config->spdm_version >> 4, main_config->spdm_version & 0x0f));
   }
+  TEEIO_DEBUG((TEEIO_DEBUG_VERBOSE, "  pqc_asym_algo=%s\n",
+               teeio_get_pqc_asym_algo_name(main_config->pqc_asym_algo)));
+  TEEIO_DEBUG((TEEIO_DEBUG_VERBOSE, "  kem_alg=%s\n",
+               teeio_get_kem_alg_name(main_config->kem_alg)));
   TEEIO_DEBUG((TEEIO_DEBUG_VERBOSE, "\n"));
 
   IDE_TEST_PORTS_CONFIG *ports = &test_config->ports_config;
@@ -2456,6 +2873,18 @@ void dump_test_config(IDE_TEST_CONFIG *test_config)
     TEEIO_DEBUG((TEEIO_DEBUG_VERBOSE, "  upper     = %s\n", get_port_by_id(test_config, top->upper_port)->port_name));
     TEEIO_DEBUG((TEEIO_DEBUG_VERBOSE, "  lower     = %s\n", get_port_by_id(test_config, top->lower_port)->port_name));
     TEEIO_DEBUG((TEEIO_DEBUG_VERBOSE, "  stream_id = %d\n", top->stream_id));
+    for(int j = 0; j < top->streams_cnt; j++) {
+      IDE_TEST_STREAM *stream = &top->streams[j];
+      if(stream->type == IDE_TEST_STREAM_TYPE_CXL_CM_IDE) {
+        TEEIO_DEBUG((TEEIO_DEBUG_VERBOSE, "  streams[%d]= %s:%d\n", j, IDE_TEST_STREAM_TYPE_NAMES[stream->type], stream->stream_id));
+      } else if(stream->has_addr_range) {
+        TEEIO_DEBUG((TEEIO_DEBUG_VERBOSE, "  streams[%d]= %s:%d:tc=%d:addr=0x%llx-0x%llx\n", j, IDE_TEST_STREAM_TYPE_NAMES[stream->type],
+                     stream->stream_id, stream->tc, (unsigned long long)stream->addr_base, (unsigned long long)stream->addr_limit));
+      } else {
+        TEEIO_DEBUG((TEEIO_DEBUG_VERBOSE, "  streams[%d]= %s:%d:tc=%d\n", j, IDE_TEST_STREAM_TYPE_NAMES[stream->type],
+                     stream->stream_id, stream->tc));
+      }
+    }
     if(top->connection == IDE_TEST_CONNECT_DIRECT) {
       TEEIO_DEBUG((TEEIO_DEBUG_VERBOSE, "  path1     = %s,%s\n", get_port_by_id(test_config, top->root_port)->port_name,
                                                                      get_port_by_id(test_config, top->lower_port)->port_name));

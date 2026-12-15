@@ -138,7 +138,7 @@ void *spdm_init_client(void)
   libspdm_register_device_buffer_func(
     spdm_context,
     LIBSPDM_SENDER_BUFFER_SIZE,
-    LIBSPDM_RECEIVER_BUFFER_SIZE,
+    LIBSPDM_MAX_RECEIVER_BUFFER_SIZE,
     spdm_device_acquire_sender_buffer,
     spdm_device_release_sender_buffer,
     spdm_device_acquire_receiver_buffer,
@@ -151,6 +151,13 @@ void *spdm_init_client(void)
     return NULL;
   }
   libspdm_set_scratch_buffer (spdm_context, scratch_buffer, scratch_buffer_size);
+
+  if (!teeio_spdm_apply_version_override(spdm_context) ||
+      !teeio_spdm_apply_pqc_algorithms(spdm_context)) {
+    free(scratch_buffer);
+    free(spdm_context);
+    return NULL;
+  }
 
   return spdm_context;
 }
