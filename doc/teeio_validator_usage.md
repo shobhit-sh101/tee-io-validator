@@ -121,6 +121,9 @@ Refer to [ide_test_ini.md](../doc/ide_test_ini.md) for detailed description of .
 # Tear down the IDE streams one by one and check the other streams stay active
 ./teeio_validator -f multi_ide.ini -c 1 -t 1 -s MultiStream.2
 
+# KeyRefresh all IDE streams each round and check they stay active (-n rounds, -e seconds between rounds)
+./teeio_validator -f multi_ide.ini -c 1 -t 1 -s MultiStream.3 -n 10 -e 5
+
 # Run cases in [TestSuite_1] in multi_ide.ini.
 ./teeio_validator -f multi_ide.ini
 ```
